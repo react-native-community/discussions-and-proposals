@@ -9,13 +9,13 @@ date: 30.11.2026
 
 ## Summary
 
-[RFC 1018](https://github.com/react-native-community/discussions-and-proposals/blob/main/proposals/1018-cxx-strict-api.md) introduces three visibility tiers for React Native's C/C++ API (`public`, `for frameworks`, and `private`), and together with [`facebook/react-native#59032`](https://github.com/facebook/react-native/pull/59032) places `uimanager`, `mounting`, `scheduler`, `runtimescheduler`, `runtime`, and `react/renderer/dom` into the `for frameworks` tier. This RFC builds on that boundary to address the remaining React/Fiber assumptions in Fabric so non-React renderers (such as Solid, Vue, Svelte, or custom native hosts) can drive Fabric directly over JSI without running React Fiber.
+[RFC 1018](https://github.com/react-native-community/discussions-and-proposals/blob/main/proposals/1018-cxx-strict-api.md) introduces three visibility tiers for React Native's C/C++ API (`public`, `for frameworks`, and `private`), and together with [`react/react-native#59032`](https://github.com/react/react-native/pull/59032) places `uimanager`, `mounting`, `scheduler`, `runtimescheduler`, `runtime`, and `react/renderer/dom` into the `for frameworks` tier. This RFC builds on that boundary to address the remaining React/Fiber assumptions in Fabric so non-React renderers (such as Solid, Vue, Svelte, or custom native hosts) can drive Fabric directly over JSI without running React Fiber.
 
 Specifically, this proposal:
 
 - confirms the minimal set of `for frameworks` targets needed for a framework-agnostic Fabric host under `RN_STRICT_API`,
-- adds an opaque, JSI-free constructor to `InstanceHandle` so non-React hosts do not allocate a JS object and `jsi::WeakObject` per shadow node,
-- fixes two `UIManager` cloning/command pitfalls (`TextInput` native-state rebasing and Yoga constant-count sibling-family reorders),
+- adds an opaque, JSI-free constructor to `InstanceHandle` (and forwarding accessor on `EventTarget`) so non-React hosts do not allocate a JS object and `jsi::WeakObject` per shadow node (implementation PR: [`react/react-native#60393`](https://github.com/react/react-native/pull/60393)),
+- defines the `UIManager` cloning/command state-rebasing contract for stateful views (`TextInput`, `ScrollView`) alongside the Yoga sibling-reorder fix that landed on `main` in [`react/react-native#59984`](https://github.com/react/react-native/pull/59984),
 - makes `UIManager::addEventListener`, `UIManagerMountHook`, and canonical (non-`"top*"`) event names symmetric across iOS and Android, and
 - adds an empty-surface lifecycle on `RCTHost` and `ReactHost` that supports reload rebinding and non-terminating stop without `AppRegistry`.
 
@@ -43,7 +43,7 @@ auto node = uiManager.createNode(
     RawProps{runtime, jsPropsObject},
     std::move(handle));
 
-// Clone with newest native-state rebasing and Yoga family-order invalidation.
+// Clone with newest native-state rebasing.
 auto updated = uiManager.cloneNode(*node, nextChildren, RawProps{runtime, nextProps});
 
 // Commit atomically to an empty surface started without AppRegistry.
@@ -66,17 +66,16 @@ auto metrics = dom::measure(uiManager, *updated);
 
 While building and shipping a zero-React Fabric host ([`@solidnative-dev/fabric-host`](https://github.com/solid-native/solid-native/tree/main/packages/fabric-host)) across React Native `0.87.0` and `0.88.1` on physical iOS and Android devices, we found that Fabric is already close to framework-agnostic. Only 36 React Native headers were needed in total (16 cross-platform C++ headers plus 20 platform shell/JNI headers, tracked in [`react-native-boundary.json`](https://github.com/solid-native/solid-native/blob/main/packages/fabric-host/native/react-native-boundary.json)), and upgrading from `0.87.0` to `0.88.1` required no behavioral native code changes.
 
-However, calling Fabric without React Fiber currently runs into five specific gaps where Fiber assumptions leak into C++ or platform shells:
+However, calling Fabric without React Fiber currently runs into four specific gaps where Fiber assumptions leak into C++ or platform shells (a fifth issue we hit on `0.87.0`–`0.88.1`, where constant-count sibling-family reorders could leave Yoga layout marked clean, was fixed on `main` in [`react/react-native#59984`](https://github.com/react/react-native/pull/59984)):
 
 1. `InstanceHandle` requires `(jsi::Runtime &, jsi::Value, Tag)` and stores a `jsi::WeakObject` referencing a JS Fiber `stateNode`. A host that tracks nodes by integer ID has to synthesize and freeze a dummy JS object for every shadow node, keep it alive in a side table, and destroy the entire shadow tree before Hermes tears down so retained `WeakObject`s do not outlive the runtime.
 2. Stateful native views (`TextInput`, `ScrollView`) advance shadow-node state on the mounting thread between JS commits. If a host clones a retained `ShadowNode` or dispatches a command without first calling `UIManager::getNewestCloneOfShadowNode`, it forks from an obsolete `mostRecentEventCount` and Fabric rejects subsequent `setTextAndSelection` commands as stale.
-3. `UIManager::cloneNode` with a new child list delegates to Yoga's clone comparison, which compares child counts and styles rather than sibling family identity order. Reordering equally styled siblings without changing child count can leave Yoga layout marked clean and keep stale native screen positions until the host clones empty and re-appends via `UIManager::appendChild`.
-4. Event interception and surface lifecycle behave differently on iOS and Android:
+3. Event interception and surface lifecycle behave differently on iOS and Android:
    - `EventEmitter::dispatchEvent` rewrites native event names with the legacy `"top"` prefix (`touchEnd` becomes `topTouchEnd`) before `EventListener` runs.
    - Android classifies some events with different priority categories than iOS (for example `scrollEndDrag` arrives with an unspecified category and `Image.load` as continuous).
    - On Android, `UIManager::addEventListener` and `UIManager::registerMountHook` work directly in C++; on iOS, registering an `EventListener` requires Objective-C++ plumbing through `RCTSurfacePresenter` / `RCTScheduler`.
    - `RCTHost` only automatically rebinds surfaces created via its `AppRegistry`-backed factory during dev reloads, so directly started surfaces must manually rebind to the replacement `RCTSurfacePresenter`.
-5. Native modules built on Nitro (`react-native-vision-camera` v5 `PreviewView`, for example) pass live `jsi::HostObject` references as Fabric props. `RawProps(folly::dynamic)` cannot carry them, so hosts depend on `RawProps(jsi::Runtime &, const jsi::Value &)` being a supported, non-deprecated path.
+4. Native modules built on Nitro (`react-native-vision-camera` v5 `PreviewView`, for example) pass live `jsi::HostObject` references as Fabric props. `RawProps(folly::dynamic)` cannot carry them, so hosts depend on `RawProps(jsi::Runtime &, const jsi::Value &)` being a supported, non-deprecated path.
 
 Addressing these gaps in React Native Core lets RFC 1018's `for frameworks` tier serve non-React renderers cleanly without duplicating Fabric or maintaining private workarounds per release.
 
@@ -86,7 +85,7 @@ This proposal stays within RFC 1018's existing `public` / `for frameworks` / `pr
 
 ### 1. Minimal `for frameworks` target set
 
-A framework-agnostic Fabric host relies on the following `for frameworks` targets established by RFC 1018 and `facebook/react-native#59032` remaining reachable under `RN_STRICT_API` + `RN_ALLOW_FRAMEWORKS`:
+A framework-agnostic Fabric host relies on the following `for frameworks` targets established by RFC 1018 and `react/react-native#59032` remaining reachable under `RN_STRICT_API` + `RN_ALLOW_FRAMEWORKS`:
 
 - `react/renderer/uimanager:uimanager` (`UIManager`, `UIManagerBinding`, `UIManagerMountHook`)
 - `react/renderer/mounting:mounting` (`ShadowTree`, `MountingCoordinator`)
@@ -99,11 +98,13 @@ Together with `react/renderer/core` (`ShadowNode`, `ShadowNodeFamily`, `RawProps
 
 ### 2. Opaque, JSI-free `InstanceHandle`
 
-Extend `facebook::react::InstanceHandle` with a factory that stores a `Tag` and an opaque `uint64_t` host identifier without creating a `jsi::WeakObject`:
+Extend `facebook::react::InstanceHandle` with a factory that stores a `Tag` and an opaque `uint64_t` host identifier in a `std::variant<jsi::WeakObject, uint64_t>` without creating a `jsi::WeakObject`, and forward `getOpaqueHostNodeId()` on `EventTarget` (implementation PR: [`react/react-native#60393`](https://github.com/react/react-native/pull/60393)):
 
 ```cpp
-class InstanceHandle final {
+class InstanceHandle {
  public:
+  using Shared = std::shared_ptr<const InstanceHandle>;
+
   // Existing React Fiber constructor (unchanged).
   InstanceHandle(
       jsi::Runtime &runtime,
@@ -111,27 +112,25 @@ class InstanceHandle final {
       Tag tag);
 
   // Framework-neutral handle with no JSI WeakObject allocation.
-  static std::shared_ptr<const InstanceHandle> createOpaque(
-      Tag tag,
-      uint64_t hostNodeId);
+  static Shared createOpaque(Tag tag, uint64_t hostNodeId);
 
-  Tag getTag() const;
-  std::optional<uint64_t> getOpaqueHostNodeId() const;
   jsi::Value getInstanceHandle(jsi::Runtime &runtime) const;
+  std::optional<uint64_t> getOpaqueHostNodeId() const;
+  Tag getTag() const;
 };
 ```
 
 When an `InstanceHandle` is created via `createOpaque`:
 
-- `getOpaqueHostNodeId()` returns the `hostNodeId`.
-- `getInstanceHandle(runtime)` returns `jsi::Value::undefined()` (or throws in debug builds if React's Fiber event emitter attempts to read a JS `stateNode` from an opaque handle).
-- Destroying the `InstanceHandle` after Hermes has shut down performs no JSI calls and cannot trigger a use-after-free on `WeakObject`.
+- `getOpaqueHostNodeId()` (and `EventTarget::getOpaqueHostNodeId()`) returns the `hostNodeId`.
+- `getInstanceHandle(runtime)` returns `jsi::Value::null()`, matching the existing null-handle contract in `EventTarget`, `ShadowNodeFamily`, `NativeDOM`, and `UIManagerBinding`.
+- Destroying the `InstanceHandle` and its `EventTarget` after Hermes has shut down performs no JSI calls and cannot trigger a use-after-free on `WeakObject`.
 
-### 3. `UIManager` cloning and Yoga reorder semantics
+### 3. `UIManager` cloning and newest-state rebasing semantics
 
-Two behaviors in `UIManager` currently require subtle host-side workarounds:
+On `0.87.0`–`0.88.1`, two behaviors in `UIManager` required host-side workarounds:
 
-1. **Yoga sibling-family reorder invalidation:** When `UIManager::cloneNode` receives a replacement `children` list, compare sibling families with `ShadowNode::sameFamily` in addition to child count and style. When child count is unchanged and styles match, a permutation of sibling families must still mark the Yoga node dirty so layout updates on screen. When all sibling families match in order (prop-only child updates), keep the existing fast path.
+1. **Yoga sibling-family reorder invalidation (fixed on `main` in `#59984`):** `YogaLayoutableShadowNode::updateYogaChildren` previously checked child count and style equality without checking per-child layout results, so permuting equally styled siblings could keep stale screen positions. [`react/react-native#59984`](https://github.com/react/react-native/pull/59984) added `hasSameLayoutResults` comparison on `main`, so hosts targeting upcoming releases can drop empty-clone + `appendChild` reorder workarounds.
 2. **Newest-clone rebasing contract:** Document clearly on `UIManager::cloneNode`, `UIManager::dispatchCommand`, and `UIManager::sendAccessibilityEvent` whether callers must pass the result of `UIManager::getNewestCloneOfShadowNode` for stateful views, or offer an opt-in flag / helper so hosts do not silently fork stale `TextInput` or `ScrollView` state.
 
 ### 4. Supported JSI `RawProps` path for opaque native resources
@@ -163,14 +162,13 @@ Add a symmetric surface entry point on `RCTHost` (iOS) and `ReactHost` (Android)
 
 ## Drawbacks
 
-- Adding an opaque mode to `InstanceHandle` introduces a small tagged union or `std::variant` check on handle accessors.
-- Fixing family-order comparison in `UIManager::cloneNode` adds an O(n) pointer-equality loop over direct children when a replacement child vector is supplied during structural commits.
+- Adding an opaque mode to `InstanceHandle` introduces a small `std::variant` check on handle accessors (and adds one discriminant byte to `InstanceHandle`).
 - Maintaining symmetric `startEmptySurface` / reload hooks on both `RCTHost` and `ReactHost` adds a small platform lifecycle surface for React Native Core to keep working across iOS and Android refactors.
 
 ## Alternatives
 
 **Keep relying on per-framework C++ workarounds on top of RFC 1018's headers.**
-This works today, as `@solidnative-dev/fabric-host` demonstrates, but every non-React host has to independently rediscover `InstanceHandle` `WeakObject` teardown ordering, `getNewestCloneOfShadowNode` rebasing, Yoga sibling-reorder invalidation, `"top"` prefix stripping, Android event-priority discrepancies, and `RCTHost` reload rebinding.
+This works today, as `@solidnative-dev/fabric-host` demonstrates, but every non-React host has to independently rediscover `InstanceHandle` `WeakObject` teardown ordering, `getNewestCloneOfShadowNode` rebasing, `"top"` prefix stripping, Android event-priority discrepancies, and `RCTHost` reload rebinding.
 
 **Wrap Fabric behind a brand-new `FabricHost` facade class in React Native Core.**
 We considered proposing a standalone static wrapper class hiding `UIManager` and `ShadowTree` completely. That would duplicate existing `UIManager` signatures, create a second API to keep in sync with `ReactCommon`, and conflict with RFC 1018's approach of exposing existing targets through `for frameworks` guards and umbrella headers.
@@ -182,8 +180,8 @@ Running another reactive framework inside React adds two reconcilers, two owners
 
 All proposed changes are additive and require no migration for existing React Native applications or libraries:
 
-1. Land standalone bugfixes first: the `UIManager::cloneNode` sibling-family Yoga invalidation fix and Android `scrollEndDrag` / `Image.load` event-priority parity.
-2. Land `InstanceHandle::createOpaque` behind `ReactCommon` unit tests covering post-runtime-teardown destruction.
+1. Land `InstanceHandle::createOpaque` and `EventTarget::getOpaqueHostNodeId` behind `ReactCommon` unit tests covering post-runtime-teardown destruction ([`react/react-native#60393`](https://github.com/react/react-native/pull/60393)).
+2. Align Android `scrollEndDrag` / `Image.load` event-priority parity and document `UIManager` newest-clone rebasing.
 3. Land cross-platform `RawEvent` canonical naming and symmetric `UIManager::addEventListener` on iOS.
 4. Add `startEmptySurface` and reload rebinding to `RCTHost` and `ReactHost`.
 
