@@ -65,14 +65,14 @@ Without `RCTSupportsRTL` (iOS) or `android:supportsRtl` (Android), `isRTL` is al
 | `swapLeftAndRightInRTL()` | No effect, warns once. Use `start` / `end` styles.                   |
 | `doLeftAndRightSwapInRTL` | Always `false`, warns once.                                          |
 
-The matching native methods are removed from `RCTI18nUtil` and `I18nUtil`.
+The matching native methods are removed from `RCTI18nUtil` and `I18nUtil`. On Android, `I18nUtil.forceRTL` no longer takes a `Context`.
 
 ## Drawbacks
 
 - **Visual breaking change.** RTL apps that expect `marginLeft` to flip must use `marginStart`.
 - **Apps must opt in to RTL** with `RCTSupportsRTL` / `android:supportsRtl`.
 - **`forceRTL` is no longer saved**, so apps must call it on every launch.
-- **Native breaking change** for libraries that call the removed `I18nUtil` / `RCTI18nUtil` methods.
+- **Native breaking change** for libraries that call the removed `I18nUtil` / `RCTI18nUtil` methods, or `I18nUtil.forceRTL(context, value)` on Android.
 
 ## Alternatives
 
