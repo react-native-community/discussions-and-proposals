@@ -16,7 +16,7 @@ Specifically, this proposal:
 - confirms the minimal set of `for frameworks` targets needed for a framework-agnostic Fabric host under `RN_STRICT_API`,
 - adds an opaque, JSI-free constructor to `InstanceHandle` (and forwarding accessor on `EventTarget`) so non-React hosts do not allocate a JS object and `jsi::WeakObject` per shadow node (implementation PR: [`react/react-native#60393`](https://github.com/react/react-native/pull/60393)),
 - defines the `UIManager` cloning/command state-rebasing contract for stateful views (`TextInput`, `ScrollView`) alongside the Yoga sibling-reorder fix that landed on `main` in [`react/react-native#59984`](https://github.com/react/react-native/pull/59984),
-- makes `UIManager::addEventListener`, `UIManagerMountHook`, and canonical (non-`"top*"`) event names symmetric across iOS and Android, and
+- preserves `UIManager::addEventListener` / `UIManagerMountHook` in the `for frameworks` tier alongside canonical (non-`"top*"`) event names and consistent event-priority categories across iOS and Android, and
 - adds an empty-surface lifecycle on `RCTHost` and `ReactHost` that supports reload rebinding and non-terminating stop without `AppRegistry`.
 
 ## Basic example
@@ -24,11 +24,9 @@ Specifically, this proposal:
 With these changes, a non-React JSI host can mount, update, measure, handle events, and tear down a Fabric surface using only `public` and `for frameworks` headers:
 
 ```cpp
-#include <React/RuntimeScheduler.h>
-#include <react/renderer/core/EventListener.h>
-#include <react/renderer/core/InstanceHandle.h>
-#include <react/renderer/core/RawProps.h>
+#include <React/RendererCore.h>
 #include <react/renderer/dom/DOM.h>
+#include <react/renderer/runtimescheduler/RuntimeScheduler.h>
 #include <react/renderer/uimanager/UIManager.h>
 #include <react/renderer/uimanager/UIManagerMountHook.h>
 
@@ -70,11 +68,10 @@ However, calling Fabric without React Fiber currently runs into four specific ga
 
 1. `InstanceHandle` requires `(jsi::Runtime &, jsi::Value, Tag)` and stores a `jsi::WeakObject` referencing a JS Fiber `stateNode`. A host that tracks nodes by integer ID has to synthesize and freeze a dummy JS object for every shadow node, keep it alive in a side table, and destroy the entire shadow tree before Hermes tears down so retained `WeakObject`s do not outlive the runtime.
 2. Stateful native views (`TextInput`, `ScrollView`) advance shadow-node state on the mounting thread between JS commits. If a host clones a retained `ShadowNode` or dispatches a command without first calling `UIManager::getNewestCloneOfShadowNode`, it forks from an obsolete `mostRecentEventCount` and Fabric rejects subsequent `setTextAndSelection` commands as stale.
-3. Event interception and surface lifecycle behave differently on iOS and Android:
+3. Event interception and surface lifecycle have rough edges across iOS and Android:
    - `EventEmitter::dispatchEvent` rewrites native event names with the legacy `"top"` prefix (`touchEnd` becomes `topTouchEnd`) before `EventListener` runs.
-   - Android classifies some events with different priority categories than iOS (for example `scrollEndDrag` arrives with an unspecified category and `Image.load` as continuous).
-   - On Android, `UIManager::addEventListener` and `UIManager::registerMountHook` work directly in C++; on iOS, registering an `EventListener` requires Objective-C++ plumbing through `RCTSurfacePresenter` / `RCTScheduler`.
-   - `RCTHost` only automatically rebinds surfaces created via its `AppRegistry`-backed factory during dev reloads, so directly started surfaces must manually rebind to the replacement `RCTSurfacePresenter`.
+   - Some events carry unexpected priority categories (for example `scrollEndDrag` arrives as `Unspecified` rather than `Discrete`, and on Android coalescible `Image.load` events go through `dispatchUniqueEvent` and arrive as `Continuous`).
+   - `RCTHost` only automatically rebinds surfaces created via its `AppRegistry`-backed factory during dev reloads, so directly started surfaces must manually reach into `RCTSurfacePresenter` / `RCTScheduler` to rebind and wire listeners after reload.
 4. Native modules built on Nitro (`react-native-vision-camera` v5 `PreviewView`, for example) pass live `jsi::HostObject` references as Fabric props. `RawProps(folly::dynamic)` cannot carry them, so hosts depend on `RawProps(jsi::Runtime &, const jsi::Value &)` being a supported, non-deprecated path.
 
 Addressing these gaps in React Native Core lets RFC 1018's `for frameworks` tier serve non-React renderers cleanly without duplicating Fabric or maintaining private workarounds per release.
@@ -94,7 +91,7 @@ A framework-agnostic Fabric host relies on the following `for frameworks` target
 - `react/runtime:runtime` (`JSRuntimeFactoryCAPI`, `JBindingsInstaller`)
 - `react/renderer/dom:dom` (`dom::measure` for synchronous current-revision layout reads)
 
-Together with `react/renderer/core` (`ShadowNode`, `ShadowNodeFamily`, `RawProps`, `RawEvent`, `EventListener`, `InstanceHandle`, `ReactPrimitives`) and `jsi`, these form the complete cross-platform host seam.
+Together with the public `<React/RendererCore.h>` umbrella (`ShadowNode`, `ShadowNodeFamily`, `RawProps`, `RawEvent`, `EventListener`, `InstanceHandle`, `ReactPrimitives`), `<React/Utils.h>` (version info), and `jsi`, these form the complete cross-platform host seam. All of these targets are already `public` or `for frameworks` on `react/react-native` `main`.
 
 ### 2. Opaque, JSI-free `InstanceHandle`
 
@@ -141,10 +138,9 @@ Preserve the current behavior where `jsi::Object` / `jsi::HostObject` properties
 
 ### 5. Cross-platform event listener and mount hook parity
 
-- Expose `UIManager::addEventListener` and `UIManager::removeEventListener` consistently on iOS as well as Android, so iOS hosts do not need custom Objective-C++ categories on `RCTSurfacePresenter` / `RCTScheduler` to observe `RawEvent`s.
-- Preserve `UIManagerMountHook::shadowTreeDidMount(const RootShadowNode::Shared &, HighResTimeStamp)` in the `for frameworks` tier. Non-React hosts need exact mounted-revision notification to safely reclaim deleted node tags and event routes only after the retiring revision mounts on the UI thread, and to measure commit-to-mount latency.
+- Preserve `UIManager::addEventListener`, `UIManager::removeEventListener`, and `UIManagerMountHook::shadowTreeDidMount(const RootShadowNode::Shared &, HighResTimeStamp)` in the `for frameworks` tier so hosts on both iOS and Android can attach event listeners and mount hooks directly through `UIManager` without reaching into `RCTSurfacePresenter` / `RCTScheduler` internals. Non-React hosts need exact mounted-revision notification to safely reclaim deleted node tags and event routes only after the retiring revision mounts on the UI thread, and to measure commit-to-mount latency.
 - On `RawEvent`, expose the unprefixed native event name (for example `canonicalType` or moving the `"top"` prefix to React's own `EventListener`) so non-React listeners do not have to strip `"top"` and lowercase the next character.
-- Align event priority categories between Android and iOS for `scrollEndDrag` (discrete) and `Image.load` (default/asynchronous completion rather than continuous).
+- Align event priority categories across platforms for `scrollEndDrag` (`Discrete`) and Android `Image.load` (default/asynchronous completion rather than `Continuous`).
 
 ### 6. Empty-surface ownership, reload rebinding, and clean stop
 
@@ -181,8 +177,8 @@ Running another reactive framework inside React adds two reconcilers, two owners
 All proposed changes are additive and require no migration for existing React Native applications or libraries:
 
 1. Land `InstanceHandle::createOpaque` and `EventTarget::getOpaqueHostNodeId` behind `ReactCommon` unit tests covering post-runtime-teardown destruction ([`react/react-native#60393`](https://github.com/react/react-native/pull/60393)).
-2. Align Android `scrollEndDrag` / `Image.load` event-priority parity and document `UIManager` newest-clone rebasing.
-3. Land cross-platform `RawEvent` canonical naming and symmetric `UIManager::addEventListener` on iOS.
+2. Align `scrollEndDrag` / Android `Image.load` event-priority parity and document `UIManager` newest-clone rebasing.
+3. Land cross-platform `RawEvent` canonical naming.
 4. Add `startEmptySurface` and reload rebinding to `RCTHost` and `ReactHost`.
 
 Existing custom hosts (including `@solidnative-dev/fabric-host`) can adopt each piece incrementally as it ships in a React Native minor release and delete their corresponding workaround code.
