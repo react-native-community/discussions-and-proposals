@@ -119,9 +119,11 @@ Conditional styles are authored in JavaScript, but resolved on the native side. 
 - the media features that the conditions read (`dependencies`),
 - the media features that the values were resolved for (`resolvedFor`).
 
-A payload from React without the flag is skipped after one property lookup.
+When a React payload has no marker and the view has no stored conditions, resolution stops after one property lookup. For a marked JSI payload, the resolver makes a shallow copy and converts only the conditional definitions to `folly::dynamic`. Unrelated nested objects stay in JSI.
 
 **3. Updates (native, during commit).** `UIManager::setMediaFeatures` saves the new color scheme in a store (one per React Native instance) and commits each surface. In every commit, `ShadowTree::tryCommit` resolves again the views that were resolved for an older color scheme, before the commit hooks and layout. It runs in every commit because the native commit does not update React's copy of the views, so React's next commit can bring back the old values.
+
+On a scheme change, `cloneProps` receives empty `RawProps` and the new media features. The resolver reads the immutable definitions shared by the old and new props and returns a patch of plain values. This avoids copying the definitions or rebuilding the JS wrappers. React updates can still replace or remove a definition.
 
 **Optimizations.**
 
@@ -149,8 +151,8 @@ The same approach can support:
 
 ## Drawbacks
 
-- **Apps without conditional values:** only one property lookup per props update (about 0.05 µs) and a check at the root in each commit. A whole commit of 1000 views, check included, took about 0.35 µs (Mac, Release build). The lookup creates the flag name as a JS string each time; a cached `jsi::PropNameID` can improve this.
-- **With conditional values:** about +3.5 µs to create a view whose payload has a conditional value (+2 µs for an update), and about +5 µs per commit for 1000 conditional views. Most of the extra cost per payload comes from converting the whole payload to `folly::dynamic`; converting only the conditional values can improve this.
+- **Without conditional values**, the resolver checks for the payload marker and the commit checks the root trait.
+- **With conditional values**, props retain the definitions and their dependencies. A scheme change still requires a tree walk, resolving outdated views and cloning those views and their ancestors. [The implementation benchmarks](https://github.com/react/react-native/pull/60124#performance) measure prop resolution and native scheme changes separately.
 - Components that read a style value in JavaScript get the conditional object, not the resolved value (for example `TouchableOpacity` reading `opacity`).
 - **Types:** `StyleProp<T>` accepts conditional values, so a value read after `StyleSheet.flatten(style)` can be a `ConditionalStyleValue`. TypeScript code that reads one style value must handle the object or cast. Passing flattened styles on still compiles.
 
