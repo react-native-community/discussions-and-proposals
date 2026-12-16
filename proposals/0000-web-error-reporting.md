@@ -19,9 +19,7 @@ An application or telemetry library can listen without taking over React Native�
 ```javascript
 function installErrorObserver(sendToTelemetry) {
   function onError(event) {
-    if (event.isTrusted) {
-      sendToTelemetry(event.error);
-    }
+    sendToTelemetry(event.error);
   }
 
   window.addEventListener('error', onError);
@@ -47,15 +45,11 @@ Promise rejections are observed separately. A library can correlate the two even
 const outstanding = new WeakMap();
 
 window.addEventListener('unhandledrejection', event => {
-  if (event.isTrusted) {
-    outstanding.set(event.promise, {reason: event.reason});
-  }
+  outstanding.set(event.promise, {reason: event.reason});
 });
 
 window.addEventListener('rejectionhandled', event => {
-  if (event.isTrusted) {
-    outstanding.delete(event.promise);
-  }
+  outstanding.delete(event.promise);
 });
 ```
 
@@ -94,7 +88,7 @@ After
   console.error                → output + diagnostic capture, no Window error event
 ```
 
-In development, LogBox observes trusted Window error events for its inspector after startup; ordinary console diagnostics can still produce notifications. LogBox honors cancellation, including by a listener registered after it. The default console print goes through the existing console chain so that Metro, React Native DevTools, and application wrappers still receive it. React Native does not capture that same print as a second diagnostic or native report. In production, an uncanceled failure reaches native as a fatal report; ordinary console errors can produce a nonfatal native report, subject to existing filtering and `console.reportErrorsAsExceptions`.
+In development, LogBox observes Window `ErrorEvent`s for its inspector after startup, including events dispatched by application code. A synthetic event can appear in LogBox without triggering the runtime’s default console or native reporting. Ordinary console diagnostics can still produce notifications. LogBox honors cancellation, including by a listener registered after it. The default console print goes through the existing console chain so that Metro, React Native DevTools, and application wrappers still receive it. React Native does not capture that same print as a second diagnostic or native report. In production, an uncanceled failure reaches native as a fatal report; ordinary console errors can produce a nonfatal native report, subject to existing filtering and `console.reportErrorsAsExceptions`.
 
 React errors that escape an error boundary use the failure path. When React catches an error in a boundary, React Native shows it through the Window/LogBox path in development; in production it remains a nonfatal console diagnostic. Handling errors in a boundary is still how applications render a fallback UI. Observing a Window error is not a recovery mechanism.
 
@@ -115,7 +109,7 @@ This follows HTML’s [unhandled promise rejection](https://html.spec.whatwg.org
 
 ### LogBox as a consumer
 
-The exception reporter does not need to know about LogBox. A userland LogBox could listen for trusted `error` and promise rejection events, track later-handled rejections by promise identity, and use the console for ordinary diagnostics. LogBox stays in React Native in this proposal; the separation is what makes a userland implementation possible.
+The exception reporter does not need to know about LogBox. A userland LogBox could listen for `error` and promise rejection events, track later-handled rejections by promise identity, and use the console for ordinary diagnostics. LogBox stays in React Native in this proposal; the separation is what makes a userland implementation possible.
 
 ### Compatibility with installed legacy handlers
 
