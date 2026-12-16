@@ -100,12 +100,14 @@ During dispatch, an error thrown by a listener or reported from a listener does 
 
 Both events are trusted, non-bubbling `PromiseRejectionEvent`s dispatched at `window`. The read-only `promise` and `reason` properties hold the original promise and its rejection value, without wrapping the value in an `Error`.
 
-- **`unhandledrejection`** is delivered in a later task. A handler attached before notification, including in the same microtask checkpoint, prevents the event. The event is cancelable: `preventDefault()` suppresses the default development console diagnostic, but does not attach a rejection handler or change the promise’s state.
+- **`unhandledrejection`** is delivered in a later task. After draining all microtasks, including microtasks queued by other microtasks, React Native’s runtime scheduler snapshots the promises that are still unhandled. The delivery task checks each promise again before dispatch, so attaching a handler at any point before notification prevents the event. The event is cancelable: `preventDefault()` suppresses the default development console diagnostic, but does not attach a rejection handler or change the promise’s state.
 - **`rejectionhandled`** is delivered in a later task when a handler is attached to a promise that was still unhandled after its notification. It is delivered once, even if the earlier event was canceled, and is not cancelable. Attaching the handler during the `unhandledrejection` dispatch does not produce a second event.
 
 An unhandled rejection is not sent through `reportError()` and does not also produce a Window `error` event or a fatal native report. By default, React Native logs uncanceled rejections as diagnostics in development. The events are available in both development and production on supported Hermes runtimes; production does not add a default rejection diagnostic. Other Promise implementations that cannot supply the original promise keep their existing behavior rather than emitting an event with a substitute promise.
 
-This follows HTML’s [unhandled promise rejection](https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections) model. Applications should not rely on ordering relative to unrelated timers.
+This follows HTML’s [unhandled promise rejection](https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections) model. Hermes reports rejection and handler attachment to React Native synchronously, without diagnostic timers. The Web events use the scheduler checkpoint and a later task, not a fixed grace period. Applications should not rely on ordering relative to unrelated timers.
+
+The legacy React Native development diagnostic keeps its existing grace periods: 100 ms for `ReferenceError`, `TypeError`, and `RangeError`, and 2 s for other rejections. React Native owns those delays rather than Hermes. A handler attached before the deadline suppresses the diagnostic; a handler attached after it was logged produces the existing follow-up warning.
 
 ### LogBox as a consumer
 
@@ -156,6 +158,7 @@ Install reporting as soon as `window` is an `EventTarget`, before DOM and Perfor
 | `ErrorUtils.setGlobalHandler()` used for telemetry | Use a Window `error` listener. Do not forward to a saved handler or cancel by default. If an SDK intentionally replaces default reporting, migrate that policy explicitly and avoid running both hooks for the same report. |
 | `ErrorUtils.reportError(error)` or `ExceptionsManager.handleException(error, false)` | Use `console.error(error)` for a diagnostic. If the caller needs guaranteed telemetry delivery independently of console policy, send that telemetry directly. |
 | `ErrorUtils.applyWithGuard()` or related helpers | Use ordinary `try`/`catch` where a boundary is needed, and decide explicitly whether to recover, log, report, or rethrow. |
+| `HermesInternal.enablePromiseRejectionTracker()` used to observe unhandled rejections | Use Window `unhandledrejection` and `rejectionhandled` listeners on supported runtimes. The old Hermes callbacks retain their arguments, but no longer wait. If you need a fixed grace period, implement it in your integration. Do not install a second Hermes tracker alongside the Web events. |
 
 A codemod could flag legacy calls and suggest replacements. Handler registration, guard helpers, and timer rethrows need review because the intent is not always visible in the syntax. Libraries that support versions without Web reporting should feature-detect `globalThis.reportError` and keep a fallback until their minimum supported version includes it; `window.addEventListener` alone does not prove that the runtime emits these error events.
 
