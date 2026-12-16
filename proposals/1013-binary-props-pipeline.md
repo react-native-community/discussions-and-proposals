@@ -216,7 +216,7 @@ The tag says how the value is stored. The ints after the header depend on the ta
 | 6 | String | the number of code points, then one int per code point |
 | 7 | Array | the number of elements, the number of ints they take, then the elements |
 | 8 | Map | the number of entries, the number of ints they take, then per entry a String key and the value |
-| 9 | Struct | the number of fields, the number of ints they take, then the fields; each field carries its own field id in its header |
+| 9 | (unused) | reserved; an earlier struct encoding with a tag per field was removed |
 | 10 | Raw | the number of ints, then ints that only the component reads |
 | 11 | Compact struct | see *Nested objects* |
 | 12 | Compact struct array | see *Arrays and arrays of structs* |
@@ -351,16 +351,20 @@ case "halo":
 
 We must keep this contract: a record always carries the whole new value of the prop, never a partial value. The setter replaces the previous value. Managers rely on this contract. They keep the received object and use it after the setter returns. `BaseViewManager` stores `transform` and `filter` in view tags; it re-reads the `transform` tag on layout changes and the `filter` tag in `onAfterUpdateTransaction`. `ReactScrollView` keeps the last `contentOffset` map and compares the next map against it.
 
-Codegen now also generates a descriptor of the struct, and one `writeFields` function. The same `writeFields` builds the dynamic for `getDiffProps` and the binary record. With `generateOptionalObjectProperties`, `tint` is a `std::optional` member, and the generated code is:
+Codegen now also generates a descriptor of the struct, and one `writeFields` function. The same `writeFields` builds the binary record and the dynamic for `getDiffProps`; the dynamic takes its field names from the descriptor. With `generateOptionalObjectProperties`, `tint` is a `std::optional` member, and the generated code is:
 
 ```cpp
 // generated header (this RFC)
-inline constexpr std::array<BinaryStructField, 2> RNTFancyGlowViewHaloFields{{
+inline constexpr std::array<BinaryStructField, 2> RNTFancyGlowViewHaloLayoutFields{{
     {0, "radius", binaryFloat32, false},
     {1, "tint", binaryInt32, true},           // optional: it has a presence bit
 }};
 inline constexpr auto RNTFancyGlowViewHaloLayout =
-    makeBinaryStructDescriptor<RNTFancyGlowViewHaloFields>();
+    makeBinaryStructDescriptor<RNTFancyGlowViewHaloLayoutFields>();
+constexpr const BinaryStructDescriptor& binaryStructDescriptor(
+    std::type_identity<RNTFancyGlowViewHaloStruct>) {
+  return RNTFancyGlowViewHaloLayout;
+}
 
 template <typename Sink>
 void writeFields(Sink& sink, const RNTFancyGlowViewHaloStruct& value) {
@@ -641,7 +645,7 @@ bool GlowChartProps::getBinaryDiffProps(
 }
 ```
 
-A struct is written as a compact struct when its type has a descriptor and a `writeFields` overload:
+A struct type needs two overloads: `binaryStructDescriptor`, which gives its descriptor, and `writeFields`, which writes each set field. The binary writer uses both to write a compact struct. The map payload uses the same `writeFields` and takes the field names from the descriptor:
 
 ```cpp
 inline constexpr std::array<BinaryStructField, 2> pointFields{
@@ -658,7 +662,7 @@ void writeFields(Sink& sink, const Point& value) {
 }
 ```
 
-`getBinaryPropNames()` returns the name and descriptor of each id. The fallback and the debug check use it.
+`getBinaryPropNames()` returns the name, enum strings and descriptor of each prop id. The fallback and the debug check use it. Struct fields are named only in their descriptor.
 
 **C++: Raw sections.** A component can also write its own format. A Raw record holds ints that only the component reads:
 
@@ -935,7 +939,7 @@ This was an isolated benchmark, not a whole-app measurement. The workload in the
 - **Reuse MapBuffer as the props protocol.** MapBuffer keys are `uint16_t` constants agreed at build time, and it keeps them sorted for random access. Our records are consumed once, in order. MapBuffer also cannot hold string keys, null values or mixed-type arrays, which Mixed props need. `MapBufferBuilder::build()` also crosses JNI as one object per map.
 - **Mixed through the existing map, per prop.** The transaction carries an object array next to the int buffer. A Mixed value could still go there as a `ReadableNativeMap`, with a record pointing to it. This keeps one JNI object per Mixed value, and it keeps folly on the Java boundary.
 - **Transform as a C++ matrix or C++ decomposition.** See *Transforms*. A matrix goes stale on layout changes. A decomposition covers only canonical shapes and only Android.
-- **Tagged field-id structs with eager maps.** This was the first implementation. It keeps a tag per field and builds a `JavaOnlyMap` per struct. The codec benchmark favors compact structs with lazy maps.
+- **Tagged field-id structs with eager maps.** This was the first implementation. It keeps a tag per field and builds a `JavaOnlyMap` per struct. The codec benchmark favors compact structs with lazy maps. It is removed, and tag 9 stays unused.
 - **Optimize the map path** (pooling, lazier maps): doesn't really address the core problem of many small allocations and many JNI calls, and is a lot of work for a small gain
 - **Introduce a fast path for animated props**: this is something that reanimated already has for non-layout props, but it is not a general solution, and increases the scope of RN update flows
 - **Do nothing**: every animation library keeps reimplementing an unsupported fast path against internal APIs.
