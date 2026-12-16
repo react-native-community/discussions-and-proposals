@@ -8,9 +8,9 @@ date: 2026-12-16
 
 ## Summary
 
-This is a proposal to use the Web’s `reportError()` and Window `error` events for JavaScript error reporting in React Native. Code can report a failure without throwing it from the current call, and applications and libraries can observe failures without replacing a global handler. `console.error()` remains the API for diagnostics that should not be treated as uncaught errors.
+This is a proposal to use the Web’s `reportError()` and Window `error` events for JavaScript error reporting in React Native. Code can report a failure without throwing it from the current call, and applications and libraries can observe failures without replacing a global handler. Window `unhandledrejection` and `rejectionhandled` events let the same observers track unhandled promise rejections and learn when they are later handled. `console.error()` remains the API for diagnostics that should not be treated as uncaught errors.
 
-The scope is JavaScript error reporting in the initialized React Native runtime. We propose migrating away from `ErrorUtils` and `ExceptionsManager.handleException()` together, after a compatibility period. This proposal does not change the default production runtime shutdown policy, define new unhandled promise rejection behavior, or cover native crashes.
+The scope is JavaScript error reporting in the initialized React Native runtime. We propose migrating away from `ErrorUtils` and `ExceptionsManager.handleException()` together, after a compatibility period. This proposal does not change the default production runtime shutdown policy or cover native crashes.
 
 ## Basic example
 
@@ -41,6 +41,24 @@ try {
 
 The listener runs synchronously. It does not need to call a saved handler or do anything to preserve default reporting. An application that deliberately wants to suppress the default action can call `event.preventDefault()` inside its listener. That is not necessary for telemetry.
 
+Promise rejections are observed separately. A library can correlate the two events by promise identity:
+
+```javascript
+const outstanding = new WeakMap();
+
+window.addEventListener('unhandledrejection', event => {
+  if (event.isTrusted) {
+    outstanding.set(event.promise, {reason: event.reason});
+  }
+});
+
+window.addEventListener('rejectionhandled', event => {
+  if (event.isTrusted) {
+    outstanding.delete(event.promise);
+  }
+});
+```
+
 ## Motivation
 
 React Native has several ways to report a JavaScript error: `console.error()`, `ErrorUtils.reportError()`, `ErrorUtils.reportFatalError()`, `ExceptionsManager.handleException(error, isFatal)`, and throwing in a new task, for example `setTimeout(() => { throw error; }, 0)`. The differences are hard to infer from the names. The entry point determines when an error is reported, whether a custom handler sees it, whether LogBox opens its inspector or shows a notification, and what reaches native code. A timer rethrow also moves the report out of the current call, even if the caller only wanted to report a value.
@@ -48,6 +66,8 @@ React Native has several ways to report a JavaScript error: `console.error()`, `
 Observation is coupled to replacement. A library that calls `ErrorUtils.setGlobalHandler()` must decide whether and how to forward to the previous handler. Two libraries can independently make reasonable choices and still hide an error from each other or from React Native. The application reporting a failure often does not even know which library installed the handler.
 
 We want three operations that developers can choose by intent: **report a failure, observe failures, or log a diagnostic**. Multiple observers should coexist, suppression should be explicit in the new API, and call sites and observers should be able to migrate independently. Adopting Web APIs also lets cross-platform libraries share their reporting and observation code rather than keeping a React Native-specific adapter indefinitely. This follows the approach in [RFC0744: Well-defined event loop processing model](https://github.com/react-native-community/discussions-and-proposals/blob/main/proposals/0744-well-defined-event-loop.md): adopt the Web semantics that matter to shared JavaScript, while documenting the host-specific behavior.
+
+Promise rejection tracking has a similar gap: the existing development diagnostic is visible in the console, but libraries cannot subscribe to the original promise and reason, or detect a later handler, through a public API. Rejections should remain distinguishable from uncaught exceptions, without requiring libraries to replace the engine’s rejection tracker.
 
 ## Detailed design
 
@@ -82,6 +102,21 @@ During dispatch, an error thrown by a listener or reported from a listener does 
 
 **Production runtime shutdown is unchanged.** The native host still applies the existing policy to an uncanceled fatal report. Only the scheduler’s own fatal handoff can clear pending scheduler and rendering work; calling `reportError()` explicitly, including from a listener, does not inherit that behavior. We plan to revisit automatic shutdown separately after rollout. This proposal does not promise that a runtime continues after a fatal report.
 
+### Promise rejection events
+
+Both events are trusted, non-bubbling `PromiseRejectionEvent`s dispatched at `window`. The read-only `promise` and `reason` properties hold the original promise and its rejection value, without wrapping the value in an `Error`.
+
+- **`unhandledrejection`** is delivered in a later task. A handler attached before notification, including in the same microtask checkpoint, prevents the event. The event is cancelable: `preventDefault()` suppresses the default development console diagnostic, but does not attach a rejection handler or change the promise’s state.
+- **`rejectionhandled`** is delivered in a later task when a handler is attached to a promise that was still unhandled after its notification. It is delivered once, even if the earlier event was canceled, and is not cancelable. Attaching the handler during the `unhandledrejection` dispatch does not produce a second event.
+
+An unhandled rejection is not sent through `reportError()` and does not also produce a Window `error` event or a fatal native report. By default, React Native logs uncanceled rejections as diagnostics in development. The events are available in both development and production on supported Hermes runtimes; production does not add a default rejection diagnostic. Other Promise implementations that cannot supply the original promise keep their existing behavior rather than emitting an event with a substitute promise.
+
+This follows HTML’s [unhandled promise rejection](https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections) model. Applications should not rely on ordering relative to unrelated timers.
+
+### LogBox as a consumer
+
+The exception reporter does not need to know about LogBox. A userland LogBox could listen for trusted `error` and promise rejection events, track later-handled rejections by promise identity, and use the console for ordinary diagnostics. LogBox stays in React Native in this proposal; the separation is what makes a userland implementation possible.
+
 ### Compatibility with installed legacy handlers
 
 While the legacy APIs are available, a temporary adapter consults a handler installed through `ErrorUtils.setGlobalHandler()` before Window dispatch for public `reportError()`, `ErrorUtils.reportFatalError()`, and uncaught scheduler errors. This preserves the existing handler’s ability to replace default reporting without hiding failures from new observers.
@@ -115,7 +150,7 @@ Install reporting as soon as `window` is an `EventTarget`, before DOM and Perfor
 
 ## Adoption strategy
 
-1. **Canary: introduce the Web APIs without deprecation warnings.** Keep the legacy behavior when the rollout flag is off. Let applications and libraries try reporting and observing independently.
+1. **Canary: introduce the Web APIs without deprecation warnings.** Keep the legacy behavior when the rollout flag is off. Let applications and libraries try reporting and observing independently, including both promise rejection events on supported runtimes.
 2. **During rollout: migrate React Native and Metro.** Use `reportError()` for failures and `console.error()` for soft diagnostics. Retain the flag-off behavior and startup fallback. Metro must also continue to work with older React Native runtimes and outside React Native.
 3. **Stable: make the Web path unconditional, then deprecate together.** Add annotations and one-time development warnings for legacy entry points after the framework’s own callers have migrated. Keep the adapter for applications and libraries during the migration window.
 4. **After the migration window: remove the old APIs and the adapter together.** Coordinate with maintainers of error monitoring SDKs and frameworks before removing `ErrorUtils` and `ExceptionsManager.handleException()` from the initialized runtime. Keep the pre-initialization fallback.
@@ -132,7 +167,7 @@ A codemod could flag legacy calls and suggest replacements. Handler registration
 
 ## How we teach this
 
-Document three jobs: **report a failure** with `reportError(value)`; **observe failures** with a Window `error` listener; **log a diagnostic** with `console.error()`. Link to the Web API documentation for the common behavior and explain LogBox, native reporting, and runtime shutdown as React Native-specific defaults. Teach React error boundaries separately as a way to recover UI, not as a replacement for global telemetry.
+Document three jobs: **report a failure** with `reportError(value)`; **observe failures** with a Window `error` listener; **log a diagnostic** with `console.error()`. Link to the Web API documentation for the common behavior and explain LogBox, native reporting, and runtime shutdown as React Native-specific defaults. Teach React error boundaries separately as a way to recover UI, not as a replacement for global telemetry. Document that `unhandledrejection` observes a rejected promise, `rejectionhandled` tells you it later acquired a handler, and canceling a rejection event only suppresses the default diagnostic.
 
 The migration guide should show the reporting and observation migrations independently, including an example of a library that only observes and one that intentionally cancels. Release notes should distinguish when the Web APIs become available, when legacy APIs begin warning, and when they are removed.
 
