@@ -14,7 +14,7 @@ React Native core should only contain shared C++ code. Today, iOS and Android ar
 
 **We propose that core define one clear interface that every platform implements, iOS and Android included, and that platform code moves behind it one library at a time.** Core declares what a platform has to provide but implements none of it. Once that boundary holds, the code can sit in separate workspace packages (`react-native-core`, `react-native-ios`, and `react-native-android`) that the existing `react-native` package composes and re-exports, so it looks and behaves exactly the same to existing users. **We are _not_ proposing that we move iOS or Android out of the monorepo or change any public API (for now).**
 
-This RFC also writes down how the work gets reviewed and who owns what: on GitHub, routed by the CODEOWNERS file we already have, with core maintainers accountable for the shared contract and platform maintainers in control of their own implementations. See [Ownership and review](#ownership-and-review).
+This RFC also writes down how the work gets reviewed and who owns what: on GitHub, with pull requests routed to experts by the CODEOWNERS file we already have, core maintainers accountable for the shared contract and platform maintainers in control of their own implementations. See [Ownership and review](#ownership-and-review).
 
 ## Basic example
 
@@ -86,7 +86,7 @@ Two rules keep the boundary clean. First, core contains shared C++ and interface
 
 ### Package layout
 
-All of these start as private workspace packages. Whether any of them is ever published on its own is a separate decision (see [Unresolved questions](#unresolved-questions)).
+All of these start as private workspace packages. They aren't published to npm: their contents ship bundled inside the `react-native` package, not as unpublished npm dependencies. Whether any of them is ever published on its own is a separate decision (see [Unresolved questions](#unresolved-questions)).
 
 - `packages/`
   - `react-native/`
@@ -94,7 +94,7 @@ All of these start as private workspace packages. Whether any of them is ever pu
     - `Libraries/`, `src/` Shared JS primitives (Phase 2 moves platform JS out)
     - `scripts/react_native_pods.rb` Shim to react-native-ios
     - `ReactCxxPlatform/` Test host for Fantom, stays where it is (see above)
-    - `package.json` Depends on core/ios/android at the exact same version
+    - `package.json` Bundles core/ios/android into the published package
   - `react-native-core/` Shared C++ interfaces
     - `ReactCommon/` Today's ReactCommon without the `platform/<os>/` dirs
       - `react/**/Host*.h` Each library's host points, next to the code that uses them
@@ -209,7 +209,7 @@ Each platform declares itself in its `package.json`. The CLI already finds out-o
 
 ### Keeping `react-native` the same
 
-`react-native` depends on core, iOS, and Android at its own exact version, and they all release in lockstep from the monorepo like our `@react-native/*` packages do today. JS imports don't change. `react_native_pods.rb` becomes a shim that forwards to react-native-ios, the Gradle plugin keeps `reactNativeDir` working, and pod names and Maven coordinates stay the same.
+`react-native` bundles core, iOS, and Android when it's published, so they always ship at its exact version and release in lockstep from the monorepo. JS imports don't change. `react_native_pods.rb` becomes a shim that forwards to react-native-ios, the Gradle plugin keeps `reactNativeDir` working, and pod names and Maven coordinates stay the same.
 
 The hard part is libraries. Plenty of them hardcode `node_modules/react-native/ReactCommon` or `node_modules/react-native/ReactAndroid` in their podspecs and CMake files. For a few releases, the `react-native` tarball will include those folders at their old paths, generated at publish time, while `react-native doctor` and codegen warn about the old paths and we publish helpers that resolve the new ones.
 
@@ -233,7 +233,7 @@ React Native is now part of the [React Foundation](https://react.foundation/), a
 
 Design discussion happens here, and code changes are pull requests against react/react-native, reviewed with GitHub reviews as the [contributing guide](https://reactnative.dev/contributing/managing-pull-requests) describes. Being imported isn't a prerequisite for review: a change is reproduced, discussed, and approved in the open, and then lands through the repository's documented process. A contributor shouldn't need anything beyond public sources to propose, reproduce, or review a change to the boundary.
 
-Reviews go to the owners [CODEOWNERS](https://github.com/react/react-native/blob/main/.github/CODEOWNERS) already names. For this work, that's mostly:
+On pull requests, [CODEOWNERS](https://github.com/react/react-native/blob/main/.github/CODEOWNERS) requests review from the experts it already names. Issues aren't routed that way: they're triaged by hand as the [triage guide](https://reactnative.dev/contributing/triaging-github-issues) describes. For this work, the pull request reviewers are mostly:
 
 | Area | Reviewed by |
 | --- | --- |
@@ -252,7 +252,7 @@ A host point is reviewed by the owners of the library that declares it. CODEOWNE
 
 **Core maintainers are accountable for the shared contract, compatibility, and releases.** They decide what goes into a point, how long an overlap window lasts, and when a change ships.
 
-**Platform maintainers control their implementations.** An out-of-tree platform's bindings, native code, and release schedule are its own: it doesn't need core's sign-off to change its implementation, and core doesn't wait on every platform for unrelated work. The iOS and Android implementations live in react/react-native, so changes to them keep going through the review above. A platform maintainer also doesn't have to port anything to iOS or Android to report a problem: a minimal failing contract test that runs on the Fantom bench is enough, and the fix can come from them or from the library's owners.
+**Platform maintainers control their implementations.** An out-of-tree platform's bindings, native code, and release schedule are its own: it doesn't need core's sign-off to change its implementation, and core doesn't wait on every platform for unrelated work. The iOS and Android implementations live in react/react-native, so changes to them keep going through the review above. A platform maintainer also doesn't have to port anything to iOS or Android to report a problem: a minimal public C++ contract test or a failing build is enough (a contract test on the proposed Fantom bench, once it exists), and the fix can come from them or from the library's owners.
 
 ### Where to file what
 
@@ -263,13 +263,13 @@ A host point is reviewed by the owners of the library that declares it. CODEOWNE
 | A family implementation (code several platforms share) | Apple helpers used by both iOS and macOS | The repo that owns the family: react/react-native for iOS and Android code, otherwise the out-of-tree repo that hosts it | That family's maintainers |
 | A leaf issue (one platform's implementation) | A text measurement bug on Windows | That platform's own repo, like react-native-windows or react-native-macos | That platform's maintainers |
 
-When it isn't clear which one it is, react/react-native with a reproduction is a fine place to start.
+This table says where to file; it isn't automatic routing. Issues still go through manual triage, and only pull requests get reviewers from CODEOWNERS. When it isn't clear which one it is, react/react-native with a reproduction is a fine place to start.
 
 ### What a contribution looks like
 
 Say a react-native-windows maintainer finds that shared props parsing assumes a color fits in an integer:
 
-1. They open an issue on react/react-native with a contract test that fails on the Fantom bench, using a test binding whose color isn't an integer. Nobody has to build iOS or Android locally.
+1. They open an issue on react/react-native with a minimal public C++ contract test or a failing build that shows it. Once the Fantom bench this RFC proposes exists, that can be a contract test run with a test binding whose color isn't an integer; that bench and its alternate bindings aren't supported today. Nobody has to build iOS or Android locally.
 2. They send a PR with the test and the fix under `ReactCommon/react/renderer/graphics/`. CODEOWNERS requests review from `@react/native-renderer`, core maintainers see it like any other core change, and CI covers iOS and Android.
 3. If the fix needs a new or changed point, the same PR adds its index entry, and core maintainers review the contract change.
 4. The Windows binding lands in react-native-windows, on Windows' schedule.
@@ -301,7 +301,7 @@ The work is split into three phases, each with its own owners. None of the steps
 
 Phase 1 is done when out-of-tree platforms can integrate through published platform extension APIs and a written integration contract, instead of patching core. We get there in small milestones, and none of them move a file until the build already knows how to find it in both places.
 
-1. **Declare the interface in place, one point at a time.** Start with a patch an out-of-tree platform carries today. Declare that point next to the library that uses it, add its index entry and a contract test on the Fantom bench, and have iOS and Android bind exactly the code they use today. Repeat point by point, replacing `RN_SERIALIZABLE_STATE` and the `ANDROID` behavior checks with typed points library by library. Add the lint and CI job that keep new platform checks out of core. No files move. Each point is done when a platform can drop its patch for it and iOS and Android behave exactly as before; the step is done when platform headers are only included through checked seams.
+1. **Declare the interface in place, one point at a time.** A patch an out-of-tree platform carries today is a useful place to find a point, but never a prerequisite. Declare the point next to the library that uses it, add its index entry and a contract test on the Fantom bench, and have iOS and Android bind exactly the code they use today. Repeat point by point, replacing `RN_SERIALIZABLE_STATE` and the `ANDROID` behavior checks with typed points library by library. Add the lint and CI job that keep new platform checks out of core. No files move. Each point is done when its invariant is documented, an alternate binding runs the same consumer code, a control that breaks the invariant fails, and iOS and Android stay compatible; the step is done when platform headers are only included through checked seams.
 2. **One platform selector.** Replace `react_native_android_selector`, the hardcoded podspec search paths, and the per-platform `select()` arms with a single registry outside ReactCommon that drives every build system. Convert one library at a time and check that each conversion leaves compile commands unchanged. This is done when adding a platform doesn't touch anything in ReactCommon.
 3. **Placeholder packages and CI.** Add `react-native-core`, `react-native-ios`, and `react-native-android` as private, unpublished workspace packages, plus a CI job that builds core against the test host and runs the contract tests on Fantom. Teach build files to accept either the old or the new location for a file, and start tracking moves in `MOVED_PATHS.json`. We're deliberately not bridging old and new paths with symlinks: they aren't reliable on Windows checkouts or in published npm tarballs, and dual-location build files get us the same result.
 4. **First move.** Move a single file, modal's `platform/cxx/ModalHostViewUtils.cpp`, into `react-native-core/portable/` as a pure rename, and confirm that `git log --follow` and blame follow it. This proves the history-preserving path before anything bigger moves.
@@ -346,8 +346,8 @@ This is done when out-of-tree platforms no longer override anything in core's tr
 
 We'd rather measure what it's like to maintain a platform than count adoption or pull requests. Those depend on each platform's own priorities, so we track them separately. The ones we care about:
 
-- **Owner routing:** issues and PRs on the boundary reach the right CODEOWNERS team without being bounced around.
-- **Reproduction effort:** a boundary bug can be reproduced from public sources with a contract test on the Fantom bench, without building iOS or Android.
+- **Owner routing:** PRs on the boundary get the right CODEOWNERS reviewers, and issues reach the right owners at triage, without being bounced around.
+- **Reproduction effort:** a boundary bug can be reproduced from public sources with a minimal C++ contract test or a failing build (on the Fantom bench, once it exists), without building iOS or Android.
 - **Self-service integration:** a new platform can find every point it needs from the index, and the number of core files it has to patch to build trends to zero.
 - **Upgrade cost:** for a platform that has adopted points, the time an upgrade takes and the number of local patches it carries, as reported by that platform's maintainers.
 
@@ -369,7 +369,7 @@ react-native-windows already keeps its Fabric platform files outside core under 
 
 ## Adoption strategy
 
-For app developers, nothing changes. `react-native` keeps its name, its JS API, its pod names, and its Maven coordinates, and it pulls in the new packages at the same version.
+For app developers, nothing changes. `react-native` keeps its name, its JS API, its pod names, and its Maven coordinates, and it ships the new packages bundled inside it.
 
 Library authors who reference `node_modules/react-native/ReactCommon` or `node_modules/react-native/ReactAndroid` keep working through the compatibility folders for a few releases. `react-native doctor` and codegen warn about the old paths, and we publish Ruby, Gradle, and CMake helpers that resolve the new ones.
 
