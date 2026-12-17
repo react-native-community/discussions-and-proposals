@@ -39,6 +39,19 @@ try {
 
 The listener runs synchronously. It does not need to call a saved handler or do anything to preserve default reporting. An application that deliberately wants to suppress the default action can call `event.preventDefault()` inside its listener. That is not necessary for telemetry.
 
+If the application can recover and only wants a diagnostic, use `console.error()` instead:
+
+```javascript
+function loadPreferences(rawPreferences) {
+  try {
+    return JSON.parse(rawPreferences);
+  } catch (error) {
+    console.error('Could not read saved preferences; using defaults.', error);
+    return defaultPreferences;
+  }
+}
+```
+
 Promise rejections are observed separately. A library can correlate the two events by promise identity:
 
 ```javascript
@@ -96,6 +109,18 @@ During dispatch, an error thrown by a listener or reported from a listener does 
 
 **Production runtime shutdown is unchanged.** The native host still applies the existing policy to an uncanceled fatal report. Only the scheduler’s own fatal handoff can clear pending scheduler and rendering work; calling `reportError()` explicitly, including from a listener, does not inherit that behavior. We plan to revisit automatic shutdown separately after rollout. This proposal does not promise that a runtime continues after a fatal report.
 
+### Recoverable errors and console observation
+
+Use `console.error(error)` for a recoverable failure you have handled and want to log. It is the recommended replacement for `ErrorUtils.reportError(error)` and `ExceptionsManager.handleException(error, false)` when the intent is diagnostic. It does not dispatch a Window `error` event and is not a drop-in replacement for the legacy APIs’ native reporting behavior. Console diagnostics are subject to the existing console reporting policy. If a diagnostic must reach telemetry, send it explicitly.
+
+Use `reportError(error)` to report a failure as uncaught without throwing it from the current call. Throw when the failure should propagate to a caller or an error boundary. The new JavaScript APIs do not take a fatal/nonfatal flag. Removing that distinction from native reporting or changing the default production shutdown policy is outside this proposal.
+
+There is no new JavaScript console subscription API. As on the Web, a library can wrap `console.error()` and forward to the previous implementation. The wrapper can also see the default console print for a failure already observed through a Window `error` listener, so telemetry that uses both should avoid counting it twice. React Native–specific reporting integrations belong in the native host. A programmatic console log API is outside this proposal.
+
+### Synchronous event listeners
+
+Like on the Web, event listeners run synchronously once dispatch starts, even for promise rejection events that are dispatched in a later task. A slow listener delays other listeners, the default action, and other JavaScript work. Keep listeners fast: capture the data you need and defer expensive processing or telemetry to a later task. Making a listener `async` does not defer the work it does before its first `await`. If you intend to suppress the default action, call `preventDefault()` during dispatch, before deferring or awaiting work. Deferred work is not guaranteed to run if the host shuts down the runtime.
+
 ### Promise rejection events
 
 Both events are trusted, non-bubbling `PromiseRejectionEvent`s dispatched at `window`. The read-only `promise` and `reason` properties hold the original promise and its rejection value, without wrapping the value in an `Error`.
@@ -133,7 +158,7 @@ Install reporting as soon as `window` is an `EventTarget`, before DOM and Perfor
 ## Drawbacks
 
 - We temporarily support two ways to customize reporting. Preserving the old global handler’s suppression semantics means a new listener can see an event that is already canceled, even if no Window listener canceled it.
-- Dispatch is synchronous. A slow telemetry listener can delay reporting and other JavaScript work. A listener that cancels the event can also hide the default LogBox or native report from developers who expect it.
+- Synchronous dispatch makes listeners responsible for keeping their work short (see [Synchronous event listeners](#synchronous-event-listeners)). A listener that cancels the event can hide the default LogBox or native report.
 - Removing the legacy APIs is a breaking change. A soft-report migration can change whether a record reaches native telemetry, and a timer-rethrow migration changes timing. Neither is safe as an unconditional search-and-replace.
 - A library can implement its own observer list, but it cannot reliably reproduce runtime-generated events, React and scheduler integration, or the native default policy in user space.
 
